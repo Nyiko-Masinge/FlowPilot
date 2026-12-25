@@ -1,0 +1,7 @@
+<Project>
+  <PropertyGroup>
+    <!-- Local development can run without NuGet vulnerability metadata when nuget.org is unreachable. -->
+    <NuGetAudit>false</NuGetAudit>
+    <RestoreIgnoreFailedSources>true</RestoreIgnoreFailedSources>
+  </PropertyGroup>
+</Project>
