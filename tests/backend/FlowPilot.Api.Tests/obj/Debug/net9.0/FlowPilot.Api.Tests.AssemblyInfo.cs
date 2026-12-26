@@ -13,7 +13,7 @@ using System.Reflection;
 [assembly: System.Reflection.AssemblyCompanyAttribute("FlowPilot.Api.Tests")]
 [assembly: System.Reflection.AssemblyConfigurationAttribute("Debug")]
 [assembly: System.Reflection.AssemblyFileVersionAttribute("1.0.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+6699be9d0d60986c6f4e2445e5e83aabd10fd0ef")]
+[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+95f087000666db75ea9b98f70a1412599e1ab37a")]
 [assembly: System.Reflection.AssemblyProductAttribute("FlowPilot.Api.Tests")]
 [assembly: System.Reflection.AssemblyTitleAttribute("FlowPilot.Api.Tests")]
 [assembly: System.Reflection.AssemblyVersionAttribute("1.0.0.0")]

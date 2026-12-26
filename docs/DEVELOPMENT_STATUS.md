@@ -79,3 +79,13 @@ Workflow endpoints require cookie authentication and verify the caller is a memb
 
 ### Next priorities
 Add durable background execution and step-level persistence, expand role permissions, add API-level auth/CSRF and publication tests, and install React type packages when registry access is available. Keep production PostgreSQL migration/provider configuration as a separate deployment milestone.
+
+## Phase 3 — visual workflow builder (in progress)
+
+### Implemented functionality
+- Replaced raw JSON editing with a visual node canvas, node palette and configuration panel.
+- Supports adding/removing manual trigger, data set, condition and log action nodes; connecting nodes; editing basic node configuration; saving as a new backend-validated version.
+- Execution history is displayed from the organisation-scoped API.
+
+### Known issues
+The canvas is a lightweight in-house implementation. `@xyflow/react` could not be restored because the npm registry is unreachable, so this is not yet the specified React Flow implementation. Canvas placement is currently basic and edge editing does not yet configure conditional branch labels.
