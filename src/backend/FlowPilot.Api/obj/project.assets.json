@@ -1,5 +1,5 @@
 {
-  "version": 3,
+  "version": 4,
   "targets": {
     "net9.0": {
       "Microsoft.AspNetCore.OpenApi/9.0.10": {
@@ -1177,7 +1177,7 @@
     ]
   },
   "packageFolders": {
-    "C:\\Users\\Huawei i5 CCM\\.nuget\\packages": {},
+    "C:\\Users\\Huawei i5 CCM\\.nuget\\packages\\": {},
     "C:\\Program Files (x86)\\Microsoft Visual Studio\\Shared\\NuGetPackages": {}
   },
   "project": {
@@ -1186,7 +1186,7 @@
       "projectUniqueName": "C:\\Users\\Huawei i5 CCM\\OneDrive\\Documents\\Desktop\\Thank you Jesus\\FlowPilot\\src\\backend\\FlowPilot.Api\\FlowPilot.Api.csproj",
       "projectName": "FlowPilot.Api",
       "projectPath": "C:\\Users\\Huawei i5 CCM\\OneDrive\\Documents\\Desktop\\Thank you Jesus\\FlowPilot\\src\\backend\\FlowPilot.Api\\FlowPilot.Api.csproj",
-      "packagesPath": "C:\\Users\\Huawei i5 CCM\\.nuget\\packages",
+      "packagesPath": "C:\\Users\\Huawei i5 CCM\\.nuget\\packages\\",
       "outputPath": "C:\\Users\\Huawei i5 CCM\\OneDrive\\Documents\\Desktop\\Thank you Jesus\\FlowPilot\\src\\backend\\FlowPilot.Api\\obj\\",
       "projectStyle": "PackageReference",
       "fallbackFolders": [
@@ -1201,11 +1201,13 @@
         "net9.0"
       ],
       "sources": {
+        "C:\\Program Files (x86)\\Microsoft SDKs\\NuGetPackages\\": {},
         "C:\\Program Files\\dotnet\\library-packs": {},
-        "C:\\Users\\Huawei i5 CCM\\.nuget\\packages": {}
+        "https://api.nuget.org/v3/index.json": {}
       },
       "frameworks": {
         "net9.0": {
+          "framework": "net9.0",
           "targetAlias": "net9.0",
           "projectReferences": {}
         }
@@ -1220,10 +1222,11 @@
         "auditLevel": "low",
         "auditMode": "direct"
       },
-      "SdkAnalysisLevel": "9.0.300"
+      "SdkAnalysisLevel": "10.0.400"
     },
     "frameworks": {
       "net9.0": {
+        "framework": "net9.0",
         "targetAlias": "net9.0",
         "dependencies": {
           "Microsoft.AspNetCore.OpenApi": {
@@ -1246,6 +1249,24 @@
         ],
         "assetTargetFallback": true,
         "warn": true,
+        "downloadDependencies": [
+          {
+            "name": "Microsoft.AspNetCore.App.Ref",
+            "version": "[9.0.23, 9.0.23]"
+          },
+          {
+            "name": "Microsoft.NETCore.App.Host.win-x64",
+            "version": "[9.0.23, 9.0.23]"
+          },
+          {
+            "name": "Microsoft.NETCore.App.Ref",
+            "version": "[9.0.23, 9.0.23]"
+          },
+          {
+            "name": "Microsoft.WindowsDesktop.App.Ref",
+            "version": "[9.0.23, 9.0.23]"
+          }
+        ],
         "frameworkReferences": {
           "Microsoft.AspNetCore.App": {
             "privateAssets": "none"
@@ -1254,7 +1275,7 @@
             "privateAssets": "all"
           }
         },
-        "runtimeIdentifierGraphPath": "C:\\Program Files\\dotnet\\sdk\\9.0.306/PortableRuntimeIdentifierGraph.json"
+        "runtimeIdentifierGraphPath": "C:\\Program Files\\dotnet\\sdk\\10.0.405/PortableRuntimeIdentifierGraph.json"
       }
     }
   }

@@ -1,0 +1,23 @@
+services:
+  api:
+    build:
+      context: .
+      dockerfile: src/backend/FlowPilot.Api/Dockerfile
+    environment:
+      ASPNETCORE_ENVIRONMENT: Development
+      ConnectionStrings__FlowPilot: "Data Source=/app/data/flowpilot.db"
+      DataProtection__KeysPath: /app/keys
+    volumes:
+      - flowpilot-data:/app/data
+      - flowpilot-keys:/app/keys
+  frontend:
+    build:
+      context: src/frontend
+      dockerfile: Dockerfile
+    ports:
+      - "8080:80"
+    depends_on: [api]
+
+volumes:
+  flowpilot-data:
+  flowpilot-keys:

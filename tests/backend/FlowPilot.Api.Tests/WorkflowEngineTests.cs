@@ -46,6 +46,27 @@ public sealed class WorkflowEngineTests
         Assert.Equal(2, steps.Count);
     }
 
+    [Fact]
+    public void ExecutionResumesAfterCompletedCheckpointWithoutRepeatingEarlierNodes()
+    {
+        var definition = new WorkflowDefinition(1,
+            [new("start", "trigger.manual", null), new("first", "data.set", new JsonObject { ["key"] = "first", ["value"] = true }), new("second", "data.set", new JsonObject { ["key"] = "second", ["value"] = true })],
+            [new("start", "first"), new("first", "second")]);
+        JsonObject? checkpoint = null;
+        Assert.Throws<InvalidOperationException>(() => WorkflowEngine.Execute(definition, new JsonObject(), onStepCompleted: (state, step) =>
+        {
+            if (step.ToString()!.Contains("first")) { checkpoint = state; throw new InvalidOperationException("simulated worker restart"); }
+        }));
+
+        var resumedNodes = new List<string>();
+        var (output, _) = WorkflowEngine.Execute(definition, checkpoint!, resumeAfterNodeId: "first", onStepCompleted: (_, step) => resumedNodes.Add(step.ToString()!));
+
+        Assert.True((bool)output["first"]!);
+        Assert.True((bool)output["second"]!);
+        Assert.Single(resumedNodes);
+        Assert.Contains("second", resumedNodes[0]);
+    }
+
     [Theory]
     [InlineData("approved", "true")]
     [InlineData("rejected", "false")]

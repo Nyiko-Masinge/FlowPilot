@@ -9,13 +9,21 @@ using Microsoft.EntityFrameworkCore;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using FlowPilot.Api.Workflows;
+using FlowPilot.Api.Agents;
 using System.Threading.RateLimiting;
+using Microsoft.AspNetCore.DataProtection;
 
 var builder = WebApplication.CreateBuilder(args);
+var keyPath = builder.Configuration["DataProtection:KeysPath"];
+var dataProtection = builder.Services.AddDataProtection().SetApplicationName("FlowPilot");
+if (!string.IsNullOrWhiteSpace(keyPath)) dataProtection.PersistKeysToFileSystem(new DirectoryInfo(keyPath));
 var connection = builder.Configuration.GetConnectionString("FlowPilot") ?? "Data Source=flowpilot.db";
 builder.Services.AddDbContext<AppDbContext>(options => options.UseSqlite(connection));
 builder.Services.AddSingleton<ExecutionQueue>();
 builder.Services.AddHostedService<ExecutionWorker>();
+builder.Services.AddHostedService<ScheduleWorker>();
+builder.Services.AddHttpClient("openai", client => client.Timeout = TimeSpan.FromSeconds(30));
+builder.Services.AddScoped<AgentService>();
 builder.Services.AddScoped<IPasswordHasher<AppUser>, PasswordHasher<AppUser>>();
 builder.Services.AddSingleton(new PasswordHasher<AppUser>());
 builder.Services.AddRateLimiter(options =>
@@ -171,11 +179,42 @@ app.MapDelete("/api/organisations/{organisationId:guid}/members/{memberUserId:gu
     if (actor.Role != "Owner" && target.Role == "Owner") return Results.Forbid();
     db.OrganisationMembers.Remove(target); await db.SaveChangesAsync(); return Results.NoContent();
 }).RequireAuthorization();
-app.MapGet("/api/dashboard", async (ClaimsPrincipal principal, AppDbContext db) =>
+app.MapGet("/api/dashboard", async (Guid? organisationId, ClaimsPrincipal principal, AppDbContext db) =>
 {
     var userId = Guid.Parse(principal.FindFirstValue(ClaimTypes.NameIdentifier)!);
-    var hasOrganisation = await db.OrganisationMembers.AnyAsync(x => x.UserId == userId);
-    return hasOrganisation ? Results.Ok(new DashboardSummary(0, 0, 0, 0, 0, Array.Empty<RecentActivity>())) : Results.Forbid();
+    var selectedOrganisation = organisationId ?? await db.OrganisationMembers.Where(x => x.UserId == userId).Select(x => (Guid?)x.OrganisationId).FirstOrDefaultAsync();
+    if (selectedOrganisation is null || !await IsMember(db, selectedOrganisation.Value, userId)) return Results.NotFound();
+    var workflows = db.Workflows.Where(x => x.OrganisationId == selectedOrganisation.Value);
+    var executions = db.WorkflowExecutions.Where(x => x.OrganisationId == selectedOrganisation.Value);
+    var total = await workflows.CountAsync();
+    var active = await workflows.CountAsync(x => x.Status == "Active");
+    var runCount = await executions.CountAsync(x => x.CreatedAt >= DateTimeOffset.UtcNow.AddDays(-30));
+    var successCount = await executions.CountAsync(x => x.CreatedAt >= DateTimeOffset.UtcNow.AddDays(-30) && x.Status == "Completed");
+    var recent = await executions.OrderByDescending(x => x.CreatedAt).Take(8).Join(db.Workflows, run => run.WorkflowId, workflow => workflow.Id, (run, workflow) => new RecentActivity(run.Id.ToString(), workflow.Name, run.Status, run.CreatedAt)).ToListAsync();
+    return Results.Ok(new DashboardSummary(total, active, runCount, successCount, 0, recent));
+}).RequireAuthorization();
+app.MapGet("/api/organisations/{organisationId:guid}/settings", async (Guid organisationId, ClaimsPrincipal principal, AppDbContext db) =>
+{
+    var requesterId = UserId(principal);
+    if (!await db.OrganisationMembers.AnyAsync(x => x.OrganisationId == organisationId && x.UserId == requesterId)) return Results.NotFound();
+    var org = await db.Organisations.SingleAsync(x => x.Id == organisationId);
+    var membership = await db.OrganisationMembers.SingleAsync(x => x.OrganisationId == organisationId && x.UserId == requesterId);
+    return Results.Ok(new { org.Name, org.Slug, org.TimeZone, org.Locale, role = membership.Role });
+}).RequireAuthorization();
+app.MapPut("/api/organisations/{organisationId:guid}/settings", async (Guid organisationId, OrganisationSettingsRequest request, ClaimsPrincipal principal, AppDbContext db, HttpContext context, IAntiforgery antiforgery) =>
+{
+    if (!await antiforgery.IsRequestValidAsync(context)) return Results.BadRequest(new { error = "Refresh the page and try again." });
+    var requesterId = UserId(principal);
+    var membership = await db.OrganisationMembers.SingleOrDefaultAsync(x => x.OrganisationId == organisationId && x.UserId == requesterId);
+    if (membership is null) return Results.NotFound();
+    if (membership.Role is not ("Owner" or "Administrator")) return Results.Forbid();
+    var name = request.Name.Trim();
+    if (name.Length is < 2 or > 120 || request.Locale.Length > 20 || request.TimeZone.Length > 100) return Results.ValidationProblem(new Dictionary<string, string[]> { ["settings"] = ["Provide a workspace name, locale and time zone within the supported length limits."] });
+    try { _ = TimeZoneInfo.FindSystemTimeZoneById(request.TimeZone); } catch (TimeZoneNotFoundException) { return Results.ValidationProblem(new Dictionary<string, string[]> { ["timeZone"] = ["Choose a valid time zone identifier."] }); }
+    var org = await db.Organisations.SingleAsync(x => x.Id == organisationId);
+    org.Name = name; org.TimeZone = request.TimeZone; org.Locale = request.Locale;
+    await db.SaveChangesAsync();
+    return Results.Ok(new { org.Name, org.Slug, org.TimeZone, org.Locale, role = membership.Role });
 }).RequireAuthorization();
 
 app.MapGet("/api/organisations/{organisationId:guid}/workflows", async (Guid organisationId, ClaimsPrincipal principal, AppDbContext db) =>
@@ -264,6 +303,52 @@ app.MapPost("/api/organisations/{organisationId:guid}/workflows/{workflowId:guid
     await context.RequestServices.GetRequiredService<ExecutionQueue>().EnqueueAsync(execution.Id, context.RequestAborted);
     return Results.Accepted($"/api/organisations/{organisationId}/executions/{execution.Id}", new { execution.Id, execution.Status, workflowVersion = version.Version, execution.CreatedAt });
 }).RequireAuthorization();
+app.MapPost("/api/organisations/{organisationId:guid}/workflows/{workflowId:guid}/schedule", async (Guid organisationId, Guid workflowId, ScheduleRequest request, ClaimsPrincipal principal, AppDbContext db, HttpContext context, IAntiforgery antiforgery) =>
+{
+    if (!await antiforgery.IsRequestValidAsync(context)) return Results.BadRequest(new { error = "Refresh the page and try again." });
+    if (!await IsWorkflowOperator(db, organisationId, UserId(principal))) return Results.NotFound();
+    if (request.IntervalMinutes is < 5 or > 10080) return Results.ValidationProblem(new Dictionary<string, string[]> { ["intervalMinutes"] = ["Schedule interval must be between 5 minutes and 7 days."] });
+    var workflow = await db.Workflows.SingleOrDefaultAsync(x => x.Id == workflowId && x.OrganisationId == organisationId && x.Status == "Active");
+    if (workflow is null) return Results.Conflict(new { error = "Publish the workflow before scheduling it." });
+    var schedule = await db.WorkflowSchedules.SingleOrDefaultAsync(x => x.WorkflowId == workflowId && x.OrganisationId == organisationId);
+    if (schedule is null) { schedule = new WorkflowSchedule { WorkflowId = workflowId, OrganisationId = organisationId }; db.WorkflowSchedules.Add(schedule); }
+    schedule.IntervalMinutes = request.IntervalMinutes; schedule.NextRunAt = DateTimeOffset.UtcNow.AddMinutes(request.IntervalMinutes); schedule.Enabled = request.Enabled;
+    await db.SaveChangesAsync(); return Results.Ok(new { schedule.Id, schedule.IntervalMinutes, schedule.NextRunAt, schedule.Enabled });
+}).RequireAuthorization();
+app.MapPost("/api/organisations/{organisationId:guid}/workflows/{workflowId:guid}/webhook", async (Guid organisationId, Guid workflowId, ClaimsPrincipal principal, AppDbContext db, HttpContext context, IAntiforgery antiforgery) =>
+{
+    if (!await antiforgery.IsRequestValidAsync(context)) return Results.BadRequest(new { error = "Refresh the page and try again." });
+    if (!await IsWorkflowOperator(db, organisationId, UserId(principal))) return Results.NotFound();
+    var workflow = await db.Workflows.SingleOrDefaultAsync(x => x.Id == workflowId && x.OrganisationId == organisationId && x.Status == "Active");
+    if (workflow is null) return Results.Conflict(new { error = "Publish the workflow before enabling a webhook." });
+    var trigger = await db.WebhookTriggers.SingleOrDefaultAsync(x => x.OrganisationId == organisationId && x.WorkflowId == workflowId);
+    if (trigger is null) { trigger = new WebhookTrigger { OrganisationId = organisationId, WorkflowId = workflowId }; db.WebhookTriggers.Add(trigger); await db.SaveChangesAsync(); }
+    return Results.Ok(new { trigger.Id, endpoint = $"/api/webhooks/{trigger.Id}", signature = "HMAC-SHA256 of timestamp + '.' + eventId + '.' + raw request body using configured Webhooks:HmacKey; send X-FlowPilot-Timestamp, X-FlowPilot-EventId and X-FlowPilot-Signature" });
+}).RequireAuthorization();
+app.MapPost("/api/webhooks/{triggerId:guid}", async (Guid triggerId, HttpRequest request, AppDbContext db, ExecutionQueue queue, IConfiguration configuration, CancellationToken token) =>
+{
+    var key = configuration["Webhooks:HmacKey"] ?? Environment.GetEnvironmentVariable("FLOWPILOT_WEBHOOK_HMAC_KEY");
+    if (string.IsNullOrWhiteSpace(key)) return Results.StatusCode(503);
+    if (request.ContentLength is > 262144) return Results.StatusCode(413);
+    var timestamp = request.Headers["X-FlowPilot-Timestamp"].ToString(); var supplied = request.Headers["X-FlowPilot-Signature"].ToString();
+    var eventId = request.Headers["X-FlowPilot-EventId"].ToString();
+    if (eventId.Length is < 8 or > 128 || !Regex.IsMatch(eventId, @"^[a-zA-Z0-9._:-]+$")) return Results.BadRequest(new { error = "A valid X-FlowPilot-EventId is required." });
+    using var reader = new StreamReader(request.Body); var body = await reader.ReadToEndAsync(token);
+    if (body.Length > 262144) return Results.StatusCode(413);
+    if (!WebhookSignature.Verify(key, timestamp, eventId, body, supplied, DateTimeOffset.UtcNow)) return Results.Unauthorized();
+    var trigger = await db.WebhookTriggers.SingleOrDefaultAsync(x => x.Id == triggerId && x.Enabled, token);
+    if (trigger is null) return Results.NotFound();
+    try { _ = JsonNode.Parse(body) as JsonObject ?? throw new JsonException("Webhook payload must be a JSON object."); } catch (JsonException) { return Results.BadRequest(new { error = "Webhook payload must be a JSON object." }); }
+    if (await db.WebhookDeliveries.AnyAsync(x => x.TriggerId == triggerId && x.EventId == eventId, token)) return Results.Conflict(new { error = "Duplicate webhook event." });
+    var workflow = await db.Workflows.SingleOrDefaultAsync(x => x.Id == trigger.WorkflowId && x.OrganisationId == trigger.OrganisationId && x.Status == "Active", token);
+    if (workflow is null) return Results.NotFound();
+    var version = await db.WorkflowVersions.SingleAsync(x => x.WorkflowId == workflow.Id && x.OrganisationId == trigger.OrganisationId && x.Version == workflow.CurrentVersion, token);
+    var execution = new WorkflowExecution { OrganisationId = trigger.OrganisationId, WorkflowId = workflow.Id, WorkflowVersionId = version.Id, InputJson = body };
+    db.WebhookDeliveries.Add(new WebhookDelivery { TriggerId = triggerId, EventId = eventId });
+    db.WorkflowExecutions.Add(execution); try { await db.SaveChangesAsync(token); } catch (DbUpdateException) { return Results.Conflict(new { error = "Duplicate webhook event." }); }
+    await queue.EnqueueAsync(execution.Id, token);
+    return Results.Accepted($"/api/organisations/{trigger.OrganisationId}/executions/{execution.Id}", new { execution.Id, execution.Status });
+}).AllowAnonymous().RequireRateLimiting("auth");
 app.MapPost("/api/organisations/{organisationId:guid}/executions/{executionId:guid}/cancel", async (Guid organisationId, Guid executionId, ClaimsPrincipal principal, AppDbContext db, HttpContext context, IAntiforgery antiforgery) =>
 {
     if (!await antiforgery.IsRequestValidAsync(context)) return Results.BadRequest(new { error = "Refresh the page and try again." });
@@ -273,7 +358,7 @@ app.MapPost("/api/organisations/{organisationId:guid}/executions/{executionId:gu
     if (execution.Status is "Completed" or "Failed" or "Cancelled") return Results.Conflict(new { error = "This execution is already finished." });
     execution.Status = "Cancelled"; execution.CompletedAt = DateTimeOffset.UtcNow;
     var job = await db.DurableJobs.SingleOrDefaultAsync(x => x.ExecutionId == executionId);
-    if (job is not null && job.Status == "Queued") job.Status = "Cancelled";
+    if (job is not null && job.Status is "Queued" or "Running") { job.Status = "Cancelled"; job.LeaseUntil = null; }
     await db.SaveChangesAsync();
     return Results.Ok(new { execution.Id, execution.Status });
 }).RequireAuthorization();
@@ -291,6 +376,138 @@ app.MapGet("/api/organisations/{organisationId:guid}/executions/{executionId:gui
     if (run is null) return Results.NotFound();
     var steps = await db.ExecutionSteps.Where(x => x.ExecutionId == run.Id && x.OrganisationId == organisationId).OrderBy(x => x.Attempt).ThenBy(x => x.StartedAt).Select(x => new { x.NodeId, x.Attempt, x.Status, x.OutputJson, x.Error, x.StartedAt, x.CompletedAt }).ToListAsync();
     return Results.Ok(new { run.Id, run.Status, run.Error, run.Attempt, run.CreatedAt, run.CompletedAt, result = run.ResultJson, steps });
+}).RequireAuthorization();
+app.MapGet("/api/agent-tools", () => Results.Ok(AgentService.ToolRegistry.Select(x => new { name = x.Key, description = x.Value, sideEffect = false })));
+app.MapGet("/api/organisations/{organisationId:guid}/agents", async (Guid organisationId, ClaimsPrincipal principal, AppDbContext db) =>
+{
+    if (!await IsMember(db, organisationId, UserId(principal))) return Results.NotFound();
+    var agents = await db.AgentDefinitions.Where(x => x.OrganisationId == organisationId).OrderBy(x => x.Name).Select(x => new { x.Id, x.Name, x.Instructions, x.Model, x.ToolAllowlistJson, x.RequiresApprovalForActions, x.IsActive, x.CreatedAt }).ToListAsync();
+    return Results.Ok(agents);
+}).RequireAuthorization();
+app.MapPost("/api/organisations/{organisationId:guid}/agents", async (Guid organisationId, AgentCreateRequest request, ClaimsPrincipal principal, AppDbContext db, HttpContext context, IAntiforgery antiforgery) =>
+{
+    if (!await antiforgery.IsRequestValidAsync(context)) return Results.BadRequest(new { error = "Refresh the page and try again." });
+    if (!await IsWorkflowOperator(db, organisationId, UserId(principal))) return Results.NotFound();
+    if (request.Name.Trim().Length is < 2 or > 100 || request.Instructions.Length > 2000 || !Regex.IsMatch(request.Model, @"^[a-zA-Z0-9._-]{1,80}$")) return Results.ValidationProblem(new Dictionary<string, string[]> { ["agent"] = ["Check name, instructions and model values."] });
+    var tools = request.Tools.Distinct(StringComparer.Ordinal).ToArray();
+    if (tools.Any(x => !AgentService.ToolRegistry.ContainsKey(x))) return Results.ValidationProblem(new Dictionary<string, string[]> { ["tools"] = ["One or more tools are not registered."] });
+    var agent = new AgentDefinition { OrganisationId = organisationId, Name = request.Name.Trim(), Instructions = request.Instructions.Trim(), Model = request.Model, ToolAllowlistJson = JsonSerializer.Serialize(tools), CreatedBy = UserId(principal), RequiresApprovalForActions = true };
+    db.AgentDefinitions.Add(agent); await db.SaveChangesAsync();
+    return Results.Created($"/api/organisations/{organisationId}/agents/{agent.Id}", new { agent.Id, agent.Name, agent.Instructions, agent.Model, tools, agent.RequiresApprovalForActions, agent.IsActive });
+}).RequireAuthorization();
+app.MapPost("/api/organisations/{organisationId:guid}/agents/{agentId:guid}/run", async (Guid organisationId, Guid agentId, AgentRunRequest request, ClaimsPrincipal principal, AppDbContext db, AgentService agentService, HttpContext context, IAntiforgery antiforgery) =>
+{
+    if (!await antiforgery.IsRequestValidAsync(context)) return Results.BadRequest(new { error = "Refresh the page and try again." });
+    if (!await IsMember(db, organisationId, UserId(principal))) return Results.NotFound();
+    if (request.Text.Length is 0 or > 12000 || request.Categories.Length is < 2 or > 20 || request.Categories.Any(x => string.IsNullOrWhiteSpace(x) || x.Length > 100)) return Results.ValidationProblem(new Dictionary<string, string[]> { ["input"] = ["Text must be 1–12000 characters and include 2–20 categories of at most 100 characters."] });
+    var agent = await db.AgentDefinitions.SingleOrDefaultAsync(x => x.Id == agentId && x.OrganisationId == organisationId && x.IsActive);
+    if (agent is null) return Results.NotFound();
+    var allowedTools = JsonSerializer.Deserialize<string[]>(agent.ToolAllowlistJson) ?? [];
+    if (!allowedTools.Contains("text.classify")) return Results.Forbid();
+    var run = new AgentRun { OrganisationId = organisationId, AgentDefinitionId = agentId, Status = "Running", InputJson = JsonSerializer.Serialize(new { textLength = request.Text.Length, categories = request.Categories }) };
+    db.AgentRuns.Add(run); await db.SaveChangesAsync();
+    try
+    {
+        var result = await agentService.RunAsync(agent.Model, agent.Instructions, request.Text, request.Categories, context.RequestAborted);
+        run.Status = "AwaitingApproval"; run.OutputJson = JsonSerializer.Serialize(result.Output); run.ProposedTaskJson = result.Output.ProposedTask is null ? null : JsonSerializer.Serialize(result.Output.ProposedTask); run.InputTokens = result.InputTokens; run.OutputTokens = result.OutputTokens; run.CompletedAt = DateTimeOffset.UtcNow;
+        db.AiUsage.Add(new AiUsageRecord { OrganisationId = organisationId, UserId = UserId(principal), Feature = "classify", Model = agent.Model, InputTokens = result.InputTokens, OutputTokens = result.OutputTokens });
+        await db.SaveChangesAsync();
+        return Results.Ok(new { run.Id, run.Status, result = result.Output, result.InputTokens, result.OutputTokens, run.CreatedAt, run.CompletedAt });
+    }
+    catch (OperationCanceledException) { run.Status = "Cancelled"; run.CompletedAt = DateTimeOffset.UtcNow; await db.SaveChangesAsync(CancellationToken.None); return Results.StatusCode(499); }
+    catch (Exception ex) { run.Status = "Failed"; run.Error = ex.Message; run.CompletedAt = DateTimeOffset.UtcNow; await db.SaveChangesAsync(); return Results.Problem(ex.Message, statusCode: 502, extensions: new Dictionary<string, object?> { ["agentRunId"] = run.Id }); }
+}).RequireAuthorization().RequireRateLimiting("auth");
+app.MapGet("/api/organisations/{organisationId:guid}/tasks", async (Guid organisationId, ClaimsPrincipal principal, AppDbContext db) =>
+{
+    if (!await IsMember(db, organisationId, UserId(principal))) return Results.NotFound();
+    var tasks = await db.Tasks.Where(x => x.OrganisationId == organisationId).OrderByDescending(x => x.CreatedAt).Take(100).Select(x => new { x.Id, x.Title, x.Description, x.Status, x.CreatedAt }).ToListAsync();
+    return Results.Ok(tasks);
+}).RequireAuthorization();
+app.MapPost("/api/organisations/{organisationId:guid}/agent-runs/{runId:guid}/decision", async (Guid organisationId, Guid runId, AgentDecisionRequest request, ClaimsPrincipal principal, AppDbContext db, HttpContext context, IAntiforgery antiforgery) =>
+{
+    if (!await antiforgery.IsRequestValidAsync(context)) return Results.BadRequest(new { error = "Refresh the page and try again." });
+    var userId = UserId(principal);
+    var member = await db.OrganisationMembers.SingleOrDefaultAsync(x => x.OrganisationId == organisationId && x.UserId == userId);
+    if (member is null) return Results.NotFound();
+    if (member.Role is "ReadOnlyViewer" or "TeamMember") return Results.Forbid();
+    var run = await db.AgentRuns.SingleOrDefaultAsync(x => x.Id == runId && x.OrganisationId == organisationId);
+    if (run is null) return Results.NotFound();
+    if (run.Status != "AwaitingApproval" || run.Decision is not null) return Results.Conflict(new { error = "This agent proposal has already been decided or has no pending action." });
+    if (request.Approve)
+    {
+        var proposal = run.ProposedTaskJson is null ? null : JsonSerializer.Deserialize<ProposedTask>(run.ProposedTaskJson);
+        if (proposal is null) return Results.Conflict(new { error = "The agent did not propose a task." });
+        var task = new OrganisationTask { OrganisationId = organisationId, SourceAgentRunId = run.Id, CreatedBy = userId, Title = proposal.Title, Description = proposal.Description };
+        db.Tasks.Add(task); run.Decision = "Approved"; run.DecidedBy = userId; run.DecidedAt = DateTimeOffset.UtcNow; run.Status = "Completed"; await db.SaveChangesAsync();
+        return Results.Ok(new { run.Id, run.Status, decision = run.Decision, task = new { task.Id, task.Title, task.Status } });
+    }
+    run.Decision = "Rejected"; run.DecidedBy = userId; run.DecidedAt = DateTimeOffset.UtcNow; run.Status = "Rejected"; await db.SaveChangesAsync();
+    return Results.Ok(new { run.Id, run.Status, decision = run.Decision });
+}).RequireAuthorization();
+
+var integrationCatalog = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+{
+    ["gmail"] = "Gmail", ["outlook"] = "Microsoft Outlook", ["google-sheets"] = "Google Sheets",
+    ["microsoft-excel"] = "Microsoft Excel / OneDrive", ["slack"] = "Slack", ["generic-rest"] = "Generic REST API"
+};
+app.MapGet("/api/integration-catalog", () => Results.Ok(integrationCatalog.Select(x => new { provider = x.Key, name = x.Value })));
+app.MapGet("/api/organisations/{organisationId:guid}/integrations", async (Guid organisationId, ClaimsPrincipal principal, AppDbContext db) =>
+{
+    if (!await IsMember(db, organisationId, UserId(principal))) return Results.NotFound();
+    var connections = await db.IntegrationConnections.Where(x => x.OrganisationId == organisationId).OrderBy(x => x.Provider).ThenBy(x => x.Name).Select(x => new { x.Id, x.Provider, x.Name, x.Status, x.CreatedAt, x.UpdatedAt }).ToListAsync();
+    return Results.Ok(connections);
+}).RequireAuthorization();
+app.MapPost("/api/organisations/{organisationId:guid}/ai/{operation}", async (Guid organisationId, string operation, AiTransformRequest request, ClaimsPrincipal principal, AppDbContext db, AgentService ai, CancellationToken token) =>
+{
+    var userId = UserId(principal);
+    if (!await IsMember(db, organisationId, userId)) return Results.NotFound();
+    if (request.Text.Length is < 1 or > 12000 || (request.Fields?.Length ?? 0) > 20 || (request.Fields ?? []).Any(x => string.IsNullOrWhiteSpace(x) || x.Length > 80)) return Results.ValidationProblem(new Dictionary<string, string[]> { ["input"] = ["Text must be 1–12,000 characters and at most 20 short extraction fields are allowed."] });
+    if (operation is not ("extract" or "summarize" or "respond" or "workflow")) return Results.NotFound();
+    try
+    {
+        var result = await ai.TransformAsync(operation, request.Text, request.Fields ?? [], token);
+        if (operation == "workflow")
+        {
+            if (result.Data["definition"] is not JsonObject definitionNode) return Results.UnprocessableEntity(new { error = "AI did not return a workflow definition." });
+            var definition = WorkflowEngine.Parse(definitionNode.ToJsonString());
+            var validation = WorkflowEngine.Validate(definition);
+            if (!validation.IsValid) return Results.UnprocessableEntity(new { error = "AI workflow proposal failed validation.", validation.Errors });
+        }
+        var model = builder.Configuration["OpenAI:DefaultModel"] ?? "gpt-4o-mini";
+        db.AiUsage.Add(new AiUsageRecord { OrganisationId = organisationId, UserId = userId, Feature = operation, Model = model, InputTokens = result.InputTokens, OutputTokens = result.OutputTokens });
+        await db.SaveChangesAsync(token);
+        return Results.Ok(new { result = result.Data, usage = new { result.InputTokens, result.OutputTokens, model } });
+    }
+    catch (OperationCanceledException) when (token.IsCancellationRequested) { return Results.StatusCode(499); }
+    catch (Exception ex) { return Results.Problem(ex.Message, statusCode: 502); }
+}).RequireAuthorization().RequireRateLimiting("auth");
+app.MapGet("/api/organisations/{organisationId:guid}/ai/usage", async (Guid organisationId, ClaimsPrincipal principal, AppDbContext db) =>
+{
+    if (!await IsMember(db, organisationId, UserId(principal))) return Results.NotFound();
+    var rows = await db.AiUsage.Where(x => x.OrganisationId == organisationId).GroupBy(x => x.Feature).Select(g => new { feature = g.Key, requests = g.Count(), inputTokens = g.Sum(x => x.InputTokens ?? 0), outputTokens = g.Sum(x => x.OutputTokens ?? 0) }).ToListAsync();
+    return Results.Ok(rows);
+}).RequireAuthorization();
+app.MapPost("/api/organisations/{organisationId:guid}/integrations", async (Guid organisationId, IntegrationConnectionRequest request, ClaimsPrincipal principal, AppDbContext db, Microsoft.AspNetCore.DataProtection.IDataProtectionProvider protection, HttpContext context, IAntiforgery antiforgery) =>
+{
+    if (!await antiforgery.IsRequestValidAsync(context)) return Results.BadRequest(new { error = "Refresh the page and try again." });
+    if (!await IsWorkflowOperator(db, organisationId, UserId(principal))) return Results.NotFound();
+    if (!integrationCatalog.ContainsKey(request.Provider) || request.Name.Trim().Length is < 2 or > 100 || request.Credentials is null) return Results.ValidationProblem(new Dictionary<string, string[]> { ["integration"] = ["Choose a supported provider, enter a name and provide credentials."] });
+    var rawCredentials = request.Credentials.ToJsonString();
+    if (rawCredentials.Length is < 2 or > 16000) return Results.ValidationProblem(new Dictionary<string, string[]> { ["credentials"] = ["Credentials must be at most 16 KB."] });
+    var provider = request.Provider.ToLowerInvariant();
+    var encryptedCredentials = Convert.ToBase64String(protection.CreateProtector("FlowPilot.IntegrationCredentials.v1").Protect(System.Text.Encoding.UTF8.GetBytes(rawCredentials)));
+    var connection = new IntegrationConnection { OrganisationId = organisationId, Provider = provider, Name = request.Name.Trim(), Status = "CredentialsStored", EncryptedCredentials = encryptedCredentials };
+    db.IntegrationConnections.Add(connection);
+    try { await db.SaveChangesAsync(); } catch (DbUpdateException) { return Results.Conflict(new { error = "A connection with this name already exists for the provider." }); }
+    return Results.Created($"/api/organisations/{organisationId}/integrations/{connection.Id}", new { connection.Id, connection.Provider, connection.Name, connection.Status, connection.CreatedAt });
+}).RequireAuthorization();
+app.MapDelete("/api/organisations/{organisationId:guid}/integrations/{connectionId:guid}", async (Guid organisationId, Guid connectionId, ClaimsPrincipal principal, AppDbContext db, HttpContext context, IAntiforgery antiforgery) =>
+{
+    if (!await antiforgery.IsRequestValidAsync(context)) return Results.BadRequest(new { error = "Refresh the page and try again." });
+    if (!await IsWorkflowOperator(db, organisationId, UserId(principal))) return Results.NotFound();
+    var connection = await db.IntegrationConnections.SingleOrDefaultAsync(x => x.Id == connectionId && x.OrganisationId == organisationId);
+    if (connection is null) return Results.NotFound();
+    db.IntegrationConnections.Remove(connection); await db.SaveChangesAsync(); return Results.NoContent();
 }).RequireAuthorization();
 
 app.Run();
@@ -311,5 +528,12 @@ public sealed record WorkflowUpdateRequest(string Name, string? Description, Wor
 public sealed record WorkflowRunRequest(JsonObject? Input);
 public sealed record AddMemberRequest(string Email, string Role);
 public sealed record UpdateMemberRoleRequest(string Role);
+public sealed record OrganisationSettingsRequest(string Name, string TimeZone, string Locale);
+public sealed record AgentCreateRequest(string Name, string Instructions, string Model, string[] Tools);
+public sealed record AgentRunRequest(string Text, string[] Categories);
+public sealed record AgentDecisionRequest(bool Approve);
+public sealed record ScheduleRequest(int IntervalMinutes, bool Enabled = true);
+public sealed record IntegrationConnectionRequest(string Provider, string Name, JsonObject? Credentials);
+public sealed record AiTransformRequest(string Text, string[]? Fields = null);
 public sealed record DashboardSummary(int TotalWorkflows, int ActiveWorkflows, int TotalExecutions, int SuccessfulExecutions, int PendingApprovals, IReadOnlyList<RecentActivity> RecentActivity);
 public sealed record RecentActivity(string Id, string WorkflowName, string Status, DateTimeOffset OccurredAt);

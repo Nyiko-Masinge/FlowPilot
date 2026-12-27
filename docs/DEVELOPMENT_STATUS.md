@@ -97,9 +97,44 @@ The canvas is a lightweight in-house implementation. `@xyflow/react` could not b
 - Execution submission persists a job and returns HTTP 202. The worker records attempts, bounded exponential retry delays, completion/failure and per-node step records.
 - Added an authenticated cancellation endpoint for queued/running executions.
 - Added schema migration version 3 for job persistence.
+- Added interval schedules (5 minutes–7 days) and a polling scheduler that enqueues runs for active workflows.
+- Added webhook trigger registration and signed webhook endpoint: 5-minute timestamp window, HMAC-SHA256, 256 KB body limit, JSON object validation and event-ID deduplication.
+- Schema migration versions 7 and 8 add schedule/webhook and delivery tables.
 
 ### Known limitations
-The queue currently uses SQLite. PostgreSQL is not configured and its EF provider is unavailable at the compatible version in the offline package cache, so this is not a verified shared multi-instance queue. Lease claiming needs provider-specific atomic concurrency for multiple workers. Execution engine currently computes the graph before persisting step rows; it does not resume from the last completed node and external side effects are not idempotent. Cancellation is observed before execution but cannot interrupt a synchronous node already running. Schedules and signed webhook triggers are not implemented.
+The queue currently uses SQLite. The cached Npgsql EF provider is 8.0.4, while this application uses EF Core 9; no compatible provider or PostgreSQL server is available here, so PostgreSQL persistence and shared multi-worker behavior are not configured or verified. Lease claiming also needs provider-specific atomic concurrency for multiple workers. Current built-in nodes now checkpoint their resulting data after each node and retries resume at the next node. This is safe for the current deterministic nodes, which have no external side effects; future provider actions need idempotency keys and reconciliation before enabling automatic retries. The synchronous node engine checks cancellation between nodes and the worker enforces a 30-second execution limit; a future blocking node cannot be interrupted until its handler accepts cancellation. Schedule interval and webhook setup controls are available in the workflow UI. HMAC webhooks require server configuration `Webhooks:HmacKey` / `FLOWPILOT_WEBHOOK_HMAC_KEY`.
 
 ### Testing
-Existing 8 backend tests passed before this worker change. Re-run tests after further queue work; currently no new worker concurrency, retry, cancellation or recovery integration tests exist.
+API tests pass (15 total) using temporary output, including HMAC signature/tamper/stale timestamp checks, webhook event-ID uniqueness, schedule due-time logic, deterministic checkpoint resume, queue lease claims and a mocked structured AI response. The frontend production build passes. These tests do not exercise the HTTP webhook endpoint, end-to-end scheduled delivery, cancellation during active execution, or multiple PostgreSQL workers.
+
+## Agents — initial capability (in progress)
+
+- Added tenant-scoped agent definitions and run records, versioned schema migration 5, and a closed read-only `text.classify` capability.
+- Added an OpenAI chat completions provider adapter using a server-only `OPENAI_API_KEY` / `OpenAI:ApiKey`, strict result bounds, timeout, and token usage recording.
+- Added authenticated API endpoints for listing/creating agents and running classification; added a UI page for creating and trying the enquiry triage agent.
+- No action tools are registered. The agent cannot make external changes. Agent runs require real provider credentials and were not live-tested.
+- API compiles with zero warnings using a temporary output folder because a previously started API process currently locks the normal build output. Frontend production build passes.
+
+## Phases 5–9 — implementation status
+
+### Phase 5: integrations
+- Added a tenant-scoped integration catalog and connection list/create/delete APIs plus a Connections screen.
+- Credential JSON is encrypted with ASP.NET Core Data Protection before persistence; API responses omit credential material. Data Protection keys can be persisted with `DataProtection:KeysPath` and must be shared and backed up for multi-instance production.
+- Connections are labelled `CredentialsStored`; Gmail, Outlook, Sheets, Excel/OneDrive and Slack OAuth consent/callback, token refresh, provider health checks, and workflow action adapters are not implemented. Generic REST execution and SSRF-safe host controls are also still required. Do not treat stored credentials as a connected application.
+- Added SQLite schema migration 9.
+
+### Phase 6: AI
+- Server-side OpenAI features now include classification, extraction, summarisation, response drafting and validated workflow proposals. Workflow proposals are returned for review and are never automatically saved or published. A frontend AI workspace exposes these operations.
+- Added an organisation-scoped AI usage ledger with feature, model and input/output token counts.
+- Multiple model providers, tenant usage limits, cost/latency reporting and live-call verification are not complete. Live calls require `OPENAI_API_KEY` and were not verified here.
+
+### Phase 7: agents and document intelligence
+- Existing agent runs are tenant-scoped and the proposed task requires human approval before creation.
+- Controlled side-effect tools, document upload/extraction, OCR, embeddings, permission-filtered RAG and retrieval are not implemented. Document providers and storage/retention requirements need deployment configuration.
+
+### Phase 8: SaaS commercialisation
+- No subscription, billing, payment processing, metering/entitlements or onboarding flow is implemented. Payment provider selection and credentials remain open.
+
+### Phase 9: production readiness
+- Added API and frontend Dockerfiles, an Nginx API proxy, persistent local SQLite/Data Protection volumes, and a GitHub Actions backend/frontend build-and-test workflow.
+- Docker images and compose were not built or run because the Docker daemon is unavailable. This compose setup uses SQLite; it is not a production multi-instance database setup. Cloud deployment, PostgreSQL, managed secret storage, telemetry/monitoring, backups/restore drills, performance tests and external security assessment remain outstanding.

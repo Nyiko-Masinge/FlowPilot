@@ -38,7 +38,8 @@ public sealed class ExecutionWorker(IServiceScopeFactory scopeFactory, ILogger<E
         using var scope = scopeFactory.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
         var now = DateTimeOffset.UtcNow;
-        var job = await db.DurableJobs.Where(x => (x.Status == "Queued" && x.AvailableAt <= now) || (x.Status == "Running" && x.LeaseUntil < now)).OrderBy(x => x.CreatedAt).FirstOrDefaultAsync(token);
+        var candidates = await db.DurableJobs.Where(x => x.Status == "Queued" || x.Status == "Running").Take(100).ToListAsync(token);
+        var job = candidates.Where(x => IsClaimable(x, now)).OrderBy(x => x.CreatedAt).FirstOrDefault();
         if (job is null) return null;
         job.Status = "Running"; job.LeaseOwner = Environment.MachineName + ":" + Environment.ProcessId; job.LeaseUntil = now.AddMinutes(2); job.Attempts++;
         try { await db.SaveChangesAsync(token); } catch (DbUpdateConcurrencyException) { return null; }
@@ -50,6 +51,19 @@ public sealed class ExecutionWorker(IServiceScopeFactory scopeFactory, ILogger<E
         for (var attempt = 1; attempt <= 3; attempt++)
         {
             try { await RunOnce(id, attempt, token); return; }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+            catch (TimeoutException ex)
+            {
+                logger.LogWarning(ex, "Execution {ExecutionId} exceeded its timeout", id);
+                using var scope = scopeFactory.CreateScope();
+                var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+                var execution = await db.WorkflowExecutions.FindAsync([id], token);
+                if (execution is not null) { execution.Status = "TimedOut"; execution.Error = ex.Message; execution.CompletedAt = DateTimeOffset.UtcNow; }
+                var job = await db.DurableJobs.SingleOrDefaultAsync(x => x.ExecutionId == id, token);
+                if (job is not null) { job.Status = "Failed"; job.LeaseUntil = null; }
+                await db.SaveChangesAsync(token);
+                return;
+            }
             catch (Exception ex) when (attempt < 3 && !token.IsCancellationRequested)
             {
                 logger.LogWarning(ex, "Execution {ExecutionId} failed on attempt {Attempt}", id, attempt);
@@ -88,16 +102,35 @@ public sealed class ExecutionWorker(IServiceScopeFactory scopeFactory, ILogger<E
         await db.SaveChangesAsync(token);
         var version = await db.WorkflowVersions.SingleAsync(x => x.Id == execution.WorkflowVersionId, token);
         var definition = WorkflowEngine.Parse(version.DefinitionJson);
-        var (output, steps) = WorkflowEngine.Execute(definition, System.Text.Json.Nodes.JsonNode.Parse(execution.InputJson) as System.Text.Json.Nodes.JsonObject ?? new());
-        foreach (var step in steps)
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(30));
+        var previousSteps = await db.ExecutionSteps.Where(x => x.ExecutionId == id && x.Status == "Completed").OrderBy(x => x.StartedAt).ToListAsync(token);
+        var checkpoint = previousSteps.LastOrDefault();
+        var resumeOutput = checkpoint is null ? System.Text.Json.Nodes.JsonNode.Parse(execution.InputJson) as System.Text.Json.Nodes.JsonObject ?? new() : System.Text.Json.Nodes.JsonNode.Parse(checkpoint.InputJson) as System.Text.Json.Nodes.JsonObject ?? new();
+        string? resumeBranch = null;
+        if (checkpoint is not null)
         {
-            var json = JsonSerializer.Serialize(step);
-            using var stepScope = scopeFactory.CreateScope();
-            var stepDb = stepScope.ServiceProvider.GetRequiredService<AppDbContext>();
-            stepDb.ExecutionSteps.Add(new ExecutionStep { OrganisationId = execution.OrganisationId, ExecutionId = id, Attempt = attempt, NodeId = JsonDocument.Parse(json).RootElement.GetProperty("nodeId").GetString() ?? "unknown", Status = "Completed", OutputJson = json, CompletedAt = DateTimeOffset.UtcNow });
-            await stepDb.SaveChangesAsync(token);
+            using var priorStep = JsonDocument.Parse(checkpoint.OutputJson);
+            if (priorStep.RootElement.TryGetProperty("branch", out var branch)) resumeBranch = branch.GetString();
         }
-        execution.Status = "Completed"; execution.ResultJson = JsonSerializer.Serialize(new { output, steps }); execution.CompletedAt = DateTimeOffset.UtcNow;
+        (System.Text.Json.Nodes.JsonObject output, IReadOnlyList<object> steps) result;
+        try
+        {
+            result = WorkflowEngine.Execute(definition, resumeOutput, timeout.Token, checkpoint?.NodeId, resumeBranch, (state, step) =>
+            {
+                db.Entry(execution).Reload();
+                if (execution.Status == "Cancelled") throw new OperationCanceledException("Execution was cancelled by a user.");
+                var serialized = JsonSerializer.Serialize(step);
+                var nodeId = JsonDocument.Parse(serialized).RootElement.GetProperty("nodeId").GetString() ?? "unknown";
+                db.ExecutionSteps.Add(new ExecutionStep { OrganisationId = execution.OrganisationId, ExecutionId = id, Attempt = attempt, NodeId = nodeId, Status = "Completed", InputJson = state.ToJsonString(), OutputJson = serialized, CompletedAt = DateTimeOffset.UtcNow });
+                db.SaveChanges();
+            });
+        }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested) { throw new TimeoutException("Workflow execution exceeded the 30 second limit."); }
+        var (output, steps) = result;
+        var completedSteps = await db.ExecutionSteps.Where(x => x.ExecutionId == id && x.Status == "Completed").OrderBy(x => x.StartedAt).Select(x => x.OutputJson).ToListAsync(token);
+        var allSteps = completedSteps.Select(json => { using var document = JsonDocument.Parse(json); return document.RootElement.Clone(); }).ToArray();
+        execution.Status = "Completed"; execution.ResultJson = JsonSerializer.Serialize(new { output, steps = allSteps }); execution.CompletedAt = DateTimeOffset.UtcNow;
         var job = await db.DurableJobs.SingleOrDefaultAsync(x => x.ExecutionId == id, token);
         if (job is not null) { job.Status = "Completed"; job.LeaseUntil = null; }
         await db.SaveChangesAsync(token);

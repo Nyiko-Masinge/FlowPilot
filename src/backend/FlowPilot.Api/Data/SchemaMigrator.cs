@@ -4,7 +4,7 @@ namespace FlowPilot.Api.Data;
 
 public static class SchemaMigrator
 {
-    public const int CurrentVersion = 3;
+    public const int CurrentVersion = 10;
 
     public static async Task ApplyAsync(AppDbContext db, CancellationToken cancellationToken = default)
     {
@@ -96,6 +96,66 @@ public static class SchemaMigrator
             await db.Database.ExecuteSqlRawAsync("CREATE UNIQUE INDEX IF NOT EXISTS IX_DurableJobs_ExecutionId ON DurableJobs (ExecutionId);");
             await db.Database.ExecuteSqlRawAsync("CREATE INDEX IF NOT EXISTS IX_DurableJobs_Status_AvailableAt ON DurableJobs (Status, AvailableAt);");
             await db.Database.ExecuteSqlRawAsync("INSERT INTO SchemaMigrations (Version, AppliedAt) VALUES (3, {0});", [DateTimeOffset.UtcNow.ToString("O")], cancellationToken);
+        }
+        if (version < 4)
+        {
+            var connection = db.Database.GetDbConnection();
+            var openedHere = connection.State != System.Data.ConnectionState.Open;
+            if (openedHere) await connection.OpenAsync(cancellationToken);
+            try
+            {
+                var columns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                await using (var command = connection.CreateCommand())
+                {
+                    command.CommandText = "PRAGMA table_info('Organisations')";
+                    await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+                    while (await reader.ReadAsync(cancellationToken)) columns.Add(reader.GetString(1));
+                }
+                if (!columns.Contains("TimeZone")) await db.Database.ExecuteSqlRawAsync("ALTER TABLE Organisations ADD COLUMN TimeZone TEXT NOT NULL DEFAULT 'Africa/Johannesburg';", cancellationToken);
+                if (!columns.Contains("Locale")) await db.Database.ExecuteSqlRawAsync("ALTER TABLE Organisations ADD COLUMN Locale TEXT NOT NULL DEFAULT 'en-ZA';", cancellationToken);
+            }
+            finally { if (openedHere) await connection.CloseAsync(); }
+            await db.Database.ExecuteSqlRawAsync("INSERT INTO SchemaMigrations (Version, AppliedAt) VALUES (4, {0});", [DateTimeOffset.UtcNow.ToString("O")], cancellationToken);
+        }
+        if (version < 5)
+        {
+            await db.Database.ExecuteSqlRawAsync("CREATE TABLE IF NOT EXISTS AgentDefinitions (Id TEXT NOT NULL PRIMARY KEY, OrganisationId TEXT NOT NULL, Name TEXT NOT NULL, Instructions TEXT NOT NULL, Model TEXT NOT NULL, ToolAllowlistJson TEXT NOT NULL, RequiresApprovalForActions INTEGER NOT NULL, IsActive INTEGER NOT NULL, CreatedBy TEXT NOT NULL, CreatedAt TEXT NOT NULL);");
+            await db.Database.ExecuteSqlRawAsync("CREATE UNIQUE INDEX IF NOT EXISTS IX_AgentDefinitions_OrganisationId_Name ON AgentDefinitions (OrganisationId, Name);");
+            await db.Database.ExecuteSqlRawAsync("CREATE TABLE IF NOT EXISTS AgentRuns (Id TEXT NOT NULL PRIMARY KEY, OrganisationId TEXT NOT NULL, AgentDefinitionId TEXT NOT NULL, Status TEXT NOT NULL, InputJson TEXT NOT NULL, OutputJson TEXT NOT NULL, Error TEXT NULL, InputTokens INTEGER NULL, OutputTokens INTEGER NULL, CreatedAt TEXT NOT NULL, CompletedAt TEXT NULL);");
+            await db.Database.ExecuteSqlRawAsync("CREATE INDEX IF NOT EXISTS IX_AgentRuns_OrganisationId_CreatedAt ON AgentRuns (OrganisationId, CreatedAt);");
+            await db.Database.ExecuteSqlRawAsync("INSERT INTO SchemaMigrations (Version, AppliedAt) VALUES (5, {0});", [DateTimeOffset.UtcNow.ToString("O")], cancellationToken);
+        }
+        if (version < 6)
+        {
+            await db.Database.ExecuteSqlRawAsync("CREATE TABLE IF NOT EXISTS OrganisationTasks (Id TEXT NOT NULL PRIMARY KEY, OrganisationId TEXT NOT NULL, SourceAgentRunId TEXT NOT NULL, CreatedBy TEXT NOT NULL, Title TEXT NOT NULL, Description TEXT NOT NULL, Status TEXT NOT NULL, CreatedAt TEXT NOT NULL);");
+            await db.Database.ExecuteSqlRawAsync("CREATE INDEX IF NOT EXISTS IX_OrganisationTasks_OrganisationId_Status_CreatedAt ON OrganisationTasks (OrganisationId, Status, CreatedAt);");
+            await db.Database.ExecuteSqlRawAsync("INSERT INTO SchemaMigrations (Version, AppliedAt) VALUES (6, {0});", [DateTimeOffset.UtcNow.ToString("O")], cancellationToken);
+        }
+        if (version < 7)
+        {
+            await db.Database.ExecuteSqlRawAsync("CREATE TABLE IF NOT EXISTS WorkflowSchedules (Id TEXT NOT NULL PRIMARY KEY, OrganisationId TEXT NOT NULL, WorkflowId TEXT NOT NULL, IntervalMinutes INTEGER NOT NULL, NextRunAt TEXT NOT NULL, Enabled INTEGER NOT NULL, CreatedAt TEXT NOT NULL);");
+            await db.Database.ExecuteSqlRawAsync("CREATE INDEX IF NOT EXISTS IX_WorkflowSchedules_Enabled_NextRunAt ON WorkflowSchedules (Enabled, NextRunAt);");
+            await db.Database.ExecuteSqlRawAsync("CREATE TABLE IF NOT EXISTS WebhookTriggers (Id TEXT NOT NULL PRIMARY KEY, OrganisationId TEXT NOT NULL, WorkflowId TEXT NOT NULL, SecretHash TEXT NOT NULL, Enabled INTEGER NOT NULL, CreatedAt TEXT NOT NULL);");
+            await db.Database.ExecuteSqlRawAsync("CREATE UNIQUE INDEX IF NOT EXISTS IX_WebhookTriggers_OrganisationId_WorkflowId ON WebhookTriggers (OrganisationId, WorkflowId);");
+            await db.Database.ExecuteSqlRawAsync("INSERT INTO SchemaMigrations (Version, AppliedAt) VALUES (7, {0});", [DateTimeOffset.UtcNow.ToString("O")], cancellationToken);
+        }
+        if (version < 8)
+        {
+            await db.Database.ExecuteSqlRawAsync("CREATE TABLE IF NOT EXISTS WebhookDeliveries (Id TEXT NOT NULL PRIMARY KEY, TriggerId TEXT NOT NULL, EventId TEXT NOT NULL, ReceivedAt TEXT NOT NULL);");
+            await db.Database.ExecuteSqlRawAsync("CREATE UNIQUE INDEX IF NOT EXISTS IX_WebhookDeliveries_TriggerId_EventId ON WebhookDeliveries (TriggerId, EventId);");
+            await db.Database.ExecuteSqlRawAsync("INSERT INTO SchemaMigrations (Version, AppliedAt) VALUES (8, {0});", [DateTimeOffset.UtcNow.ToString("O")], cancellationToken);
+        }
+        if (version < 9)
+        {
+            await db.Database.ExecuteSqlRawAsync("CREATE TABLE IF NOT EXISTS IntegrationConnections (Id TEXT NOT NULL PRIMARY KEY, OrganisationId TEXT NOT NULL, Provider TEXT NOT NULL, Name TEXT NOT NULL, Status TEXT NOT NULL, EncryptedCredentials TEXT NOT NULL, CreatedAt TEXT NOT NULL, UpdatedAt TEXT NOT NULL);");
+            await db.Database.ExecuteSqlRawAsync("CREATE UNIQUE INDEX IF NOT EXISTS IX_IntegrationConnections_OrganisationId_Provider_Name ON IntegrationConnections (OrganisationId, Provider, Name);");
+            await db.Database.ExecuteSqlRawAsync("INSERT INTO SchemaMigrations (Version, AppliedAt) VALUES (9, {0});", [DateTimeOffset.UtcNow.ToString("O")], cancellationToken);
+        }
+        if (version < 10)
+        {
+            await db.Database.ExecuteSqlRawAsync("CREATE TABLE IF NOT EXISTS AiUsage (Id TEXT NOT NULL PRIMARY KEY, OrganisationId TEXT NOT NULL, UserId TEXT NOT NULL, Feature TEXT NOT NULL, Model TEXT NOT NULL, InputTokens INTEGER NULL, OutputTokens INTEGER NULL, CreatedAt TEXT NOT NULL);");
+            await db.Database.ExecuteSqlRawAsync("CREATE INDEX IF NOT EXISTS IX_AiUsage_OrganisationId_CreatedAt ON AiUsage (OrganisationId, CreatedAt);");
+            await db.Database.ExecuteSqlRawAsync("INSERT INTO SchemaMigrations (Version, AppliedAt) VALUES (10, {0});", [DateTimeOffset.UtcNow.ToString("O")], cancellationToken);
         }
     }
 }

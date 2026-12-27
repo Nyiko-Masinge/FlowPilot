@@ -60,29 +60,40 @@ public static class WorkflowEngine
         return new ValidationResult(errors, order);
     }
 
-    public static (JsonObject Output, IReadOnlyList<object> Steps) Execute(WorkflowDefinition definition, JsonObject input)
+    public static (JsonObject Output, IReadOnlyList<object> Steps) Execute(WorkflowDefinition definition, JsonObject input, CancellationToken cancellationToken = default, string? resumeAfterNodeId = null, string? resumeBranch = null, Action<JsonObject, object>? onStepCompleted = null)
     {
         var validation = Validate(definition);
         if (!validation.IsValid) throw new InvalidOperationException(string.Join(" ", validation.Errors));
         var values = (JsonObject)input.DeepClone();
         var nodes = definition.Nodes.ToDictionary(x => x.Id);
         var steps = new List<object>();
-        string? current = definition.Nodes.Single(x => x.Type == "trigger.manual").Id;
+        string? current;
+        if (resumeAfterNodeId is null) current = definition.Nodes.Single(x => x.Type == "trigger.manual").Id;
+        else
+        {
+            var previous = nodes.TryGetValue(resumeAfterNodeId, out var completedNode) ? completedNode : throw new InvalidOperationException("Checkpoint references an unknown node.");
+            current = definition.Edges.FirstOrDefault(x => x.From == resumeAfterNodeId && (previous.Type != "logic.condition" || x.Branch == resumeBranch))?.To;
+        }
         var visited = 0;
         while (current is not null && visited++ <= definition.Nodes.Count)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var node = nodes[current];
             if (node.Type == "data.set") values[(string)node.Config!["key"]!] = node.Config["value"]?.DeepClone();
             if (node.Type == "logic.condition")
             {
                 var key = (string)node.Config!["key"]!;
                 var passed = JsonNode.DeepEquals(values[key], node.Config["equals"]);
-                steps.Add(new { nodeId = node.Id, nodeType = node.Type, status = "Completed", branch = passed ? "true" : "false" });
+                var conditionStep = new { nodeId = node.Id, nodeType = node.Type, status = "Completed", branch = passed ? "true" : "false" };
+                steps.Add(conditionStep);
+                onStepCompleted?.Invoke((JsonObject)values.DeepClone(), conditionStep);
                 var branch = passed ? "true" : "false";
                 current = definition.Edges.FirstOrDefault(x => x.From == node.Id && x.Branch == branch)?.To;
                 continue;
             }
-            steps.Add(new { nodeId = node.Id, nodeType = node.Type, status = "Completed" });
+            var completedStep = new { nodeId = node.Id, nodeType = node.Type, status = "Completed" };
+            steps.Add(completedStep);
+            onStepCompleted?.Invoke((JsonObject)values.DeepClone(), completedStep);
             current = definition.Edges.FirstOrDefault(x => x.From == node.Id)?.To;
         }
         return (values, steps);

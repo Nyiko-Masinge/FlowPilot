@@ -1,33 +1,37 @@
 # FlowPilot
 
-FlowPilot is a business process automation platform. The repository currently contains the initial dashboard shell and API foundation; authentication, tenant persistence and workflow execution are still under development.
+FlowPilot is an early business automation platform. It currently includes organisation-scoped workflows, a visual builder, a SQLite-backed execution queue, scheduled and signed webhook triggers, agent enquiry triage, approval-gated task creation, and an integration credential vault.
 
 ## Local development
 
-Requirements: .NET 9 SDK and Node.js 20+.
+Requirements: .NET SDK 10 (the application targets .NET 9) and Node.js 20+.
 
 Start the API:
 
 ```powershell
-dotnet run --project src/backend/FlowPilot.Api
+dotnet run --project src/backend/FlowPilot.Api/FlowPilot.Api.csproj
 ```
 
-The API exposes authentication, organisation membership, workflow CRUD/versioning, validation, publishing, manual execution and execution history endpoints, plus `GET /api/health` and a development OpenAPI document at `/openapi/v1.json`. SQLite migrations run on startup in local development.
-
-Start the frontend after installing dependencies:
+Start the frontend in another terminal:
 
 ```powershell
 cd src/frontend
-npm install
+npm ci
 npm run dev
 ```
 
-The workflow screen creates and manages organisation-scoped workflow definitions through the API. The editor uses versioned JSON definitions; supported nodes are currently `trigger.manual`, `data.set`, `logic.condition`, and a no-op `action.log`. Manual runs execute synchronously in the API process.
-
-Run backend tests with:
+Run backend tests:
 
 ```powershell
 dotnet test tests/backend/FlowPilot.Api.Tests/FlowPilot.Api.Tests.csproj
 ```
 
-The dashboard currently displays an explicit empty workspace state. It does not claim to be connected to a database. PostgreSQL and Docker daemon availability are prerequisites for the next persistence milestone.
+The API uses SQLite locally. Integration credentials are encrypted with ASP.NET Core Data Protection. Webhook execution requires a server-side `FLOWPILOT_WEBHOOK_HMAC_KEY`; agent runs require `OPENAI_API_KEY`. Neither value is sent to the browser.
+
+## Containers
+
+`docker compose up --build` builds an API container and an Nginx frontend. The Nginx service proxies `/api` requests to the API. This development deployment persists SQLite and Data Protection keys in named volumes. It is a single-instance setup and does not provide PostgreSQL-backed shared queue guarantees.
+
+## Current boundaries
+
+Provider credentials can be saved, but provider OAuth and live Gmail, Outlook, Sheets, Excel/OneDrive and Slack calls are not yet implemented. Existing AI functionality is an OpenAI-backed enquiry classification flow, not the complete Phase 6 feature set. See [the development status](docs/DEVELOPMENT_STATUS.md) and [the implementation roadmap](docs/IMPLEMENTATION_ROADMAP.md) for phase gaps and verification limits.
