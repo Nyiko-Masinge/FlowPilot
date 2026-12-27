@@ -4,7 +4,7 @@ namespace FlowPilot.Api.Data;
 
 public static class SchemaMigrator
 {
-    public const int CurrentVersion = 1;
+    public const int CurrentVersion = 3;
 
     public static async Task ApplyAsync(AppDbContext db, CancellationToken cancellationToken = default)
     {
@@ -83,5 +83,19 @@ public static class SchemaMigrator
             """, cancellationToken);
         await db.Database.ExecuteSqlRawAsync("INSERT INTO SchemaMigrations (Version, AppliedAt) VALUES (1, {0});", [DateTimeOffset.UtcNow.ToString("O")], cancellationToken);
         await transaction.CommitAsync(cancellationToken);
+
+        if (version < 2)
+        {
+            await db.Database.ExecuteSqlRawAsync("CREATE TABLE IF NOT EXISTS ExecutionSteps (Id TEXT NOT NULL PRIMARY KEY, OrganisationId TEXT NOT NULL, ExecutionId TEXT NOT NULL, NodeId TEXT NOT NULL, Attempt INTEGER NOT NULL, Status TEXT NOT NULL, InputJson TEXT NOT NULL, OutputJson TEXT NOT NULL, Error TEXT NULL, StartedAt TEXT NOT NULL, CompletedAt TEXT NULL);");
+            await db.Database.ExecuteSqlRawAsync("CREATE INDEX IF NOT EXISTS IX_ExecutionSteps_ExecutionId_Attempt ON ExecutionSteps (ExecutionId, Attempt);");
+            await db.Database.ExecuteSqlRawAsync("INSERT INTO SchemaMigrations (Version, AppliedAt) VALUES (2, {0});", [DateTimeOffset.UtcNow.ToString("O")], cancellationToken);
+        }
+        if (version < 3)
+        {
+            await db.Database.ExecuteSqlRawAsync("CREATE TABLE IF NOT EXISTS DurableJobs (Id TEXT NOT NULL PRIMARY KEY, ExecutionId TEXT NOT NULL, Status TEXT NOT NULL, Attempts INTEGER NOT NULL, AvailableAt TEXT NOT NULL, LeaseOwner TEXT NULL, LeaseUntil TEXT NULL, CreatedAt TEXT NOT NULL);");
+            await db.Database.ExecuteSqlRawAsync("CREATE UNIQUE INDEX IF NOT EXISTS IX_DurableJobs_ExecutionId ON DurableJobs (ExecutionId);");
+            await db.Database.ExecuteSqlRawAsync("CREATE INDEX IF NOT EXISTS IX_DurableJobs_Status_AvailableAt ON DurableJobs (Status, AvailableAt);");
+            await db.Database.ExecuteSqlRawAsync("INSERT INTO SchemaMigrations (Version, AppliedAt) VALUES (3, {0});", [DateTimeOffset.UtcNow.ToString("O")], cancellationToken);
+        }
     }
 }

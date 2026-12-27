@@ -35,6 +35,14 @@ public static class WorkflowEngine
         {
             if (!known.Contains(edge.From) || !known.Contains(edge.To)) errors.Add($"Connection '{edge.From}' → '{edge.To}' references a missing node.");
             if (edge.From == edge.To) errors.Add($"Node '{edge.From}' cannot connect to itself.");
+            if (edge.Branch is not null and not ("true" or "false")) errors.Add($"Connection '{edge.From}' → '{edge.To}' has an unsupported branch label.");
+            if (definition.Nodes.Any(x => x.Id == edge.From && x.Type != "logic.condition") && edge.Branch is not null) errors.Add($"Only condition nodes may use branch labels.");
+        }
+        foreach (var condition in definition.Nodes.Where(x => x.Type == "logic.condition"))
+        {
+            var branches = definition.Edges.Where(x => x.From == condition.Id).Select(x => x.Branch).ToArray();
+            if (branches.Any(x => x is null) || branches.Count(x => x == "true") > 1 || branches.Count(x => x == "false") > 1)
+                errors.Add($"Condition node '{condition.Id}' must have at most one true and one false branch, each explicitly labelled.");
         }
         if (errors.Count > 0) return new ValidationResult(errors, []);
         var outgoing = definition.Edges.GroupBy(x => x.From).ToDictionary(x => x.Key, x => x.Select(e => e.To).ToArray());

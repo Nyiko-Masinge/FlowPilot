@@ -10,6 +10,8 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
     public DbSet<Workflow> Workflows => Set<Workflow>();
     public DbSet<WorkflowVersion> WorkflowVersions => Set<WorkflowVersion>();
     public DbSet<WorkflowExecution> WorkflowExecutions => Set<WorkflowExecution>();
+    public DbSet<ExecutionStep> ExecutionSteps => Set<ExecutionStep>();
+    public DbSet<DurableJob> DurableJobs => Set<DurableJob>();
 
     protected override void OnModelCreating(ModelBuilder model)
     {
@@ -21,6 +23,9 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
         model.Entity<Workflow>().HasIndex(x => new { x.OrganisationId, x.UpdatedAt });
         model.Entity<WorkflowVersion>().HasIndex(x => new { x.OrganisationId, x.WorkflowId, x.Version }).IsUnique();
         model.Entity<WorkflowExecution>().HasIndex(x => new { x.OrganisationId, x.CreatedAt });
+        model.Entity<ExecutionStep>().HasIndex(x => new { x.ExecutionId, x.Attempt });
+        model.Entity<DurableJob>().HasIndex(x => new { x.Status, x.AvailableAt });
+        model.Entity<DurableJob>().HasIndex(x => x.ExecutionId).IsUnique();
     }
 }
 
@@ -61,6 +66,34 @@ public sealed class WorkflowExecution
     public string? Error { get; set; }
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
     public DateTimeOffset? CompletedAt { get; set; }
+    public int Attempt { get; set; }
+}
+
+public sealed class ExecutionStep
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public Guid OrganisationId { get; set; }
+    public Guid ExecutionId { get; set; }
+    public string NodeId { get; set; } = "";
+    public int Attempt { get; set; }
+    public string Status { get; set; } = "Running";
+    public string InputJson { get; set; } = "{}";
+    public string OutputJson { get; set; } = "{}";
+    public string? Error { get; set; }
+    public DateTimeOffset StartedAt { get; set; } = DateTimeOffset.UtcNow;
+    public DateTimeOffset? CompletedAt { get; set; }
+}
+
+public sealed class DurableJob
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public Guid ExecutionId { get; set; }
+    public string Status { get; set; } = "Queued";
+    public int Attempts { get; set; }
+    public DateTimeOffset AvailableAt { get; set; } = DateTimeOffset.UtcNow;
+    public string? LeaseOwner { get; set; }
+    public DateTimeOffset? LeaseUntil { get; set; }
+    public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
 }
 
 public sealed class AppUser

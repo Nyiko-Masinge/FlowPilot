@@ -89,3 +89,17 @@ Add durable background execution and step-level persistence, expand role permiss
 
 ### Known issues
 The canvas is a lightweight in-house implementation. `@xyflow/react` could not be restored because the npm registry is unreachable, so this is not yet the specified React Flow implementation. Canvas placement is currently basic and edge editing does not yet configure conditional branch labels.
+
+## Phase 4 — durable automation (in progress)
+
+### Implemented functionality
+- Replaced the in-memory work channel with a database-backed `DurableJobs` table and a polling worker that leases queued/expired jobs.
+- Execution submission persists a job and returns HTTP 202. The worker records attempts, bounded exponential retry delays, completion/failure and per-node step records.
+- Added an authenticated cancellation endpoint for queued/running executions.
+- Added schema migration version 3 for job persistence.
+
+### Known limitations
+The queue currently uses SQLite. PostgreSQL is not configured and its EF provider is unavailable at the compatible version in the offline package cache, so this is not a verified shared multi-instance queue. Lease claiming needs provider-specific atomic concurrency for multiple workers. Execution engine currently computes the graph before persisting step rows; it does not resume from the last completed node and external side effects are not idempotent. Cancellation is observed before execution but cannot interrupt a synchronous node already running. Schedules and signed webhook triggers are not implemented.
+
+### Testing
+Existing 8 backend tests passed before this worker change. Re-run tests after further queue work; currently no new worker concurrency, retry, cancellation or recovery integration tests exist.

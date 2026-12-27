@@ -9,17 +9,31 @@ using Microsoft.EntityFrameworkCore;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using FlowPilot.Api.Workflows;
+using System.Threading.RateLimiting;
 
 var builder = WebApplication.CreateBuilder(args);
 var connection = builder.Configuration.GetConnectionString("FlowPilot") ?? "Data Source=flowpilot.db";
 builder.Services.AddDbContext<AppDbContext>(options => options.UseSqlite(connection));
+builder.Services.AddSingleton<ExecutionQueue>();
+builder.Services.AddHostedService<ExecutionWorker>();
 builder.Services.AddScoped<IPasswordHasher<AppUser>, PasswordHasher<AppUser>>();
+builder.Services.AddSingleton(new PasswordHasher<AppUser>());
+builder.Services.AddRateLimiter(options =>
+{
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.AddPolicy("auth", context => RateLimitPartition.GetFixedWindowLimiter(
+        context.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+        _ => new FixedWindowRateLimiterOptions { PermitLimit = 10, Window = TimeSpan.FromMinutes(1), QueueLimit = 0, AutoReplenishment = true }));
+    options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(context => RateLimitPartition.GetFixedWindowLimiter(
+        context.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+        _ => new FixedWindowRateLimiterOptions { PermitLimit = 300, Window = TimeSpan.FromMinutes(1), QueueLimit = 0, AutoReplenishment = true }));
+});
 builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationScheme).AddCookie(options =>
 {
     options.Cookie.Name = "flowpilot.session";
     options.Cookie.HttpOnly = true;
     options.Cookie.SameSite = SameSiteMode.Strict;
-    options.Cookie.SecurePolicy = CookieSecurePolicy.SameAsRequest;
+    options.Cookie.SecurePolicy = builder.Environment.IsDevelopment() ? CookieSecurePolicy.SameAsRequest : CookieSecurePolicy.Always;
     options.SlidingExpiration = true;
     options.ExpireTimeSpan = TimeSpan.FromHours(12);
     options.Events.OnRedirectToLogin = context => { context.Response.StatusCode = 401; return Task.CompletedTask; };
@@ -27,6 +41,7 @@ builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationSc
 });
 builder.Services.AddAuthorization();
 builder.Services.AddAntiforgery(options => options.HeaderName = "X-CSRF-TOKEN");
+builder.WebHost.ConfigureKestrel(options => options.Limits.MaxRequestBodySize = 1_048_576);
 builder.Services.AddOpenApi();
 builder.Services.AddCors(options => options.AddDefaultPolicy(policy => policy.WithOrigins("http://localhost:5173", "http://127.0.0.1:5173").AllowAnyHeader().AllowAnyMethod().AllowCredentials()));
 
@@ -38,6 +53,17 @@ using (var scope = app.Services.CreateScope())
 }
 if (app.Environment.IsDevelopment()) app.MapOpenApi();
 app.UseCors();
+app.Use(async (context, next) =>
+{
+    context.Response.Headers["X-Content-Type-Options"] = "nosniff";
+    context.Response.Headers["X-Frame-Options"] = "DENY";
+    context.Response.Headers["Referrer-Policy"] = "no-referrer";
+    context.Response.Headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()";
+    context.Response.Headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'";
+    await next();
+});
+if (!app.Environment.IsDevelopment()) { app.UseHsts(); app.UseHttpsRedirection(); }
+app.UseRateLimiter();
 app.UseAuthentication();
 app.UseAuthorization();
 
@@ -51,7 +77,7 @@ app.MapPost("/api/auth/register", async (RegisterRequest request, AppDbContext d
 {
     if (!await antiforgery.IsRequestValidAsync(context)) return Results.BadRequest(new { error = "Refresh the page and try again." });
     var email = request.Email.Trim();
-    if (!Regex.IsMatch(email, @"^[^\s@]+@[^\s@]+\.[^\s@]+$") || request.Password.Length < 12 || string.IsNullOrWhiteSpace(request.DisplayName) || string.IsNullOrWhiteSpace(request.OrganisationName))
+    if (email.Length > 254 || request.Password.Length is < 12 or > 256 || request.DisplayName.Length > 120 || request.OrganisationName.Length > 120 || !Regex.IsMatch(email, @"^[^\s@]+@[^\s@]+\.[^\s@]+$") || string.IsNullOrWhiteSpace(request.DisplayName) || string.IsNullOrWhiteSpace(request.OrganisationName))
         return Results.ValidationProblem(new Dictionary<string, string[]> { ["input"] = ["Provide a valid email, a password of at least 12 characters, your name and an organisation name."] });
     var normalized = email.ToUpperInvariant();
     if (await db.Users.AnyAsync(x => x.NormalizedEmail == normalized)) return Results.Conflict(new { error = "An account with this email already exists." });
@@ -64,15 +90,20 @@ app.MapPost("/api/auth/register", async (RegisterRequest request, AppDbContext d
     await db.SaveChangesAsync();
     await SignIn(context, user);
     return Results.Created("/api/organisations/" + org.Id, new { user = new { user.Id, user.Email, user.DisplayName }, organisation = new { org.Id, org.Name, org.Slug, role = "Owner" } });
-}).AllowAnonymous();
+}).AllowAnonymous().RequireRateLimiting("auth");
 app.MapPost("/api/auth/login", async (LoginRequest request, AppDbContext db, IPasswordHasher<AppUser> hasher, HttpContext context, IAntiforgery antiforgery) =>
 {
     if (!await antiforgery.IsRequestValidAsync(context)) return Results.BadRequest(new { error = "Refresh the page and try again." });
+    if (request.Email.Length > 254 || request.Password.Length > 256) return Results.Unauthorized();
     var user = await db.Users.SingleOrDefaultAsync(x => x.NormalizedEmail == request.Email.Trim().ToUpperInvariant());
-    if (user is null || hasher.VerifyHashedPassword(user, user.PasswordHash, request.Password) == PasswordVerificationResult.Failed) return Results.Unauthorized();
+    var dummy = new AppUser { Email = "invalid@example.invalid", NormalizedEmail = "INVALID@EXAMPLE.INVALID", DisplayName = "Invalid" };
+    var storedHash = user?.PasswordHash ?? hasher.HashPassword(dummy, "FlowPilot-invalid-login-dummy-password");
+    var verify = hasher.VerifyHashedPassword(user ?? dummy, storedHash, request.Password);
+    if (user is null || verify == PasswordVerificationResult.Failed) return Results.Unauthorized();
+    if (verify == PasswordVerificationResult.SuccessRehashNeeded) { user.PasswordHash = hasher.HashPassword(user, request.Password); await db.SaveChangesAsync(); }
     await SignIn(context, user);
     return Results.Ok(new { user = new { user.Id, user.Email, user.DisplayName } });
-}).AllowAnonymous();
+}).AllowAnonymous().RequireRateLimiting("auth");
 app.MapPost("/api/auth/logout", async (HttpContext context, IAntiforgery antiforgery) =>
 {
     if (!await antiforgery.IsRequestValidAsync(context)) return Results.BadRequest();
@@ -228,19 +259,23 @@ app.MapPost("/api/organisations/{organisationId:guid}/workflows/{workflowId:guid
     if (workflow.Status != "Active") return Results.Conflict(new { error = "Only active workflows can be executed." });
     var version = await db.WorkflowVersions.SingleAsync(x => x.OrganisationId == organisationId && x.WorkflowId == workflowId && x.Version == workflow.CurrentVersion);
     var definition = WorkflowEngine.Parse(version.DefinitionJson);
-    var execution = new WorkflowExecution { OrganisationId = organisationId, WorkflowId = workflowId, WorkflowVersionId = version.Id, Status = "Running", InputJson = request?.Input?.ToJsonString() ?? "{}" };
+    var execution = new WorkflowExecution { OrganisationId = organisationId, WorkflowId = workflowId, WorkflowVersionId = version.Id, Status = "Queued", InputJson = request?.Input?.ToJsonString() ?? "{}" };
     db.WorkflowExecutions.Add(execution); await db.SaveChangesAsync();
-    try
-    {
-        var (output, steps) = WorkflowEngine.Execute(definition, request?.Input ?? new JsonObject());
-        execution.Status = "Completed"; execution.ResultJson = JsonSerializer.Serialize(new { output, steps }); execution.CompletedAt = DateTimeOffset.UtcNow; await db.SaveChangesAsync();
-        return Results.Ok(new { execution.Id, execution.Status, workflowVersion = version.Version, output, steps, execution.CreatedAt, execution.CompletedAt });
-    }
-    catch (Exception ex)
-    {
-        execution.Status = "Failed"; execution.Error = ex.Message; execution.CompletedAt = DateTimeOffset.UtcNow; await db.SaveChangesAsync();
-        return Results.Problem("Workflow execution failed.", statusCode: 500, extensions: new Dictionary<string, object?> { ["executionId"] = execution.Id });
-    }
+    await context.RequestServices.GetRequiredService<ExecutionQueue>().EnqueueAsync(execution.Id, context.RequestAborted);
+    return Results.Accepted($"/api/organisations/{organisationId}/executions/{execution.Id}", new { execution.Id, execution.Status, workflowVersion = version.Version, execution.CreatedAt });
+}).RequireAuthorization();
+app.MapPost("/api/organisations/{organisationId:guid}/executions/{executionId:guid}/cancel", async (Guid organisationId, Guid executionId, ClaimsPrincipal principal, AppDbContext db, HttpContext context, IAntiforgery antiforgery) =>
+{
+    if (!await antiforgery.IsRequestValidAsync(context)) return Results.BadRequest(new { error = "Refresh the page and try again." });
+    if (!await IsMember(db, organisationId, UserId(principal))) return Results.NotFound();
+    var execution = await db.WorkflowExecutions.SingleOrDefaultAsync(x => x.Id == executionId && x.OrganisationId == organisationId);
+    if (execution is null) return Results.NotFound();
+    if (execution.Status is "Completed" or "Failed" or "Cancelled") return Results.Conflict(new { error = "This execution is already finished." });
+    execution.Status = "Cancelled"; execution.CompletedAt = DateTimeOffset.UtcNow;
+    var job = await db.DurableJobs.SingleOrDefaultAsync(x => x.ExecutionId == executionId);
+    if (job is not null && job.Status == "Queued") job.Status = "Cancelled";
+    await db.SaveChangesAsync();
+    return Results.Ok(new { execution.Id, execution.Status });
 }).RequireAuthorization();
 
 app.MapGet("/api/organisations/{organisationId:guid}/executions", async (Guid organisationId, ClaimsPrincipal principal, AppDbContext db) =>
@@ -248,6 +283,14 @@ app.MapGet("/api/organisations/{organisationId:guid}/executions", async (Guid or
     if (!await IsMember(db, organisationId, UserId(principal))) return Results.NotFound();
     var rows = await db.WorkflowExecutions.Where(x => x.OrganisationId == organisationId).OrderByDescending(x => x.CreatedAt).Take(100).Select(x => new { x.Id, x.WorkflowId, x.WorkflowVersionId, x.Status, x.Error, x.CreatedAt, x.CompletedAt }).ToListAsync();
     return Results.Ok(rows);
+}).RequireAuthorization();
+app.MapGet("/api/organisations/{organisationId:guid}/executions/{executionId:guid}", async (Guid organisationId, Guid executionId, ClaimsPrincipal principal, AppDbContext db) =>
+{
+    if (!await IsMember(db, organisationId, UserId(principal))) return Results.NotFound();
+    var run = await db.WorkflowExecutions.SingleOrDefaultAsync(x => x.Id == executionId && x.OrganisationId == organisationId);
+    if (run is null) return Results.NotFound();
+    var steps = await db.ExecutionSteps.Where(x => x.ExecutionId == run.Id && x.OrganisationId == organisationId).OrderBy(x => x.Attempt).ThenBy(x => x.StartedAt).Select(x => new { x.NodeId, x.Attempt, x.Status, x.OutputJson, x.Error, x.StartedAt, x.CompletedAt }).ToListAsync();
+    return Results.Ok(new { run.Id, run.Status, run.Error, run.Attempt, run.CreatedAt, run.CompletedAt, result = run.ResultJson, steps });
 }).RequireAuthorization();
 
 app.Run();
